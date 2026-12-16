@@ -1,36 +1,49 @@
 /**
- * Generuje codzienny briefing AI/IT (content/daily-news/{data}/{data}.md)
- * przy użyciu Perplexity (Sonar) - wbudowane wyszukiwanie + cytowania,
- * plus dodatkowa walidacja działających URL-i źródeł.
+ * Generuje codzienny briefing AI/IT (content/daily-news/{data}/{data}.md).
  *
- * Uruchamiane przez .github/workflows/daily-news.yml (cron, bez udziału lokalnego komputera).
+ * Pipeline (darmowe tiery, bez Perplexity):
+ *  1. Tavily Search API wyszukuje świeże newsy (1 zapytanie PL + 1 zapytanie świat).
+ *  2. Skrypt odrzuca kandydatów z niedziałającymi URL-ami.
+ *  3. Gemini wybiera dokładnie 3 newsy (1 Polska + 2 Świat) WYŁĄCZNIE spośród
+ *     kandydatów i pisze polskie podsumowania. URL i nazwa źródła są brane
+ *     z wyniku Tavily po candidateId, więc model nie może wymyślić adresu.
+ *
+ * Wymagane zmienne środowiskowe:
+ *  - TAVILY_API_KEY  (darmowy plan: 1000 kredytów/mies., 1 kredyt = 1 wyszukiwanie)
+ *  - GEMINI_API_KEY  (darmowy tier modeli Flash)
+ * Opcjonalnie:
+ *  - GEMINI_MODEL    (domyślnie "gemini-2.5-flash", jak w server.ts)
+ *  - FORCE_REGENERATE=1, aby nadpisać istniejący briefing na dziś
+ *
+ * Uruchamiane przez .github/workflows/daily-news.yml (cron).
  * Można też odpalić ręcznie: npm run generate:daily-news
  */
 
 import { mkdir, writeFile, access } from "node:fs/promises";
 import path from "node:path";
+import { GoogleGenAI } from "@google/genai";
 
-const PPLX_MODEL = "sonar";
-const PPLX_URL = "https://api.perplexity.ai/chat/completions";
-const MAX_ITEM_RETRIES = 2;
+const TAVILY_URL = "https://api.tavily.com/search";
+const DEFAULT_GEMINI_MODEL = "gemini-2.5-flash";
 const URL_TIMEOUT_MS = 8000;
+const MAX_RESULTS_PER_QUERY = 8;
+const LOOKBACK_DAYS = 2;
 
-// Zapasowe, znane-działające adresy źródeł, gdyby model nie znalazł nic sprawdzalnego.
-const FALLBACK_SOURCES: Record<"Polska" | "Świat", { label: string; url: string }[]> = {
-  Polska: [
-    { label: "NASK", url: "https://www.nask.pl/" },
-    { label: "Ministerstwo Cyfryzacji", url: "https://www.gov.pl/web/cyfryzacja" },
-  ],
-  Świat: [
-    { label: "TechCrunch", url: "https://techcrunch.com/" },
-    { label: "IEEE Spectrum", url: "https://spectrum.ieee.org/" },
-    { label: "Anthropic", url: "https://www.anthropic.com/" },
-  ],
-};
+type Category = "Polska" | "Świat";
 
-interface RawItem {
+interface Candidate {
+  id: number;
+  category: Category;
   title: string;
-  category: "Polska" | "Świat";
+  url: string;
+  content: string;
+  publishedDate: string | null;
+  score: number;
+}
+
+interface BriefingItem {
+  title: string;
+  category: Category;
   summary: string;
   eventDate: string;
   eventNote: string;
@@ -38,23 +51,31 @@ interface RawItem {
   sourceUrl: string;
 }
 
+interface GeminiItem {
+  candidateId: number;
+  title: string;
+  summary: string;
+  eventDate: string;
+  eventNote: string;
+}
+
 const ITEM_SCHEMA = {
   type: "object",
   properties: {
     items: {
       type: "array",
+      minItems: 3,
+      maxItems: 3,
       items: {
         type: "object",
         properties: {
+          candidateId: { type: "integer" },
           title: { type: "string" },
-          category: { type: "string", enum: ["Polska", "Świat"] },
           summary: { type: "string" },
           eventDate: { type: "string" },
           eventNote: { type: "string" },
-          sourceLabel: { type: "string" },
-          sourceUrl: { type: "string" },
         },
-        required: ["title", "category", "summary", "eventDate", "eventNote", "sourceLabel", "sourceUrl"],
+        required: ["candidateId", "title", "summary", "eventDate", "eventNote"],
       },
     },
   },
@@ -78,6 +99,12 @@ function getWarsawDateParts(): { iso: string; humanPl: string } {
   }).format(now);
 
   return { iso, humanPl };
+}
+
+function shiftIsoDate(iso: string, days: number): string {
+  const date = new Date(`${iso}T12:00:00Z`);
+  date.setUTCDate(date.getUTCDate() + days);
+  return date.toISOString().slice(0, 10);
 }
 
 async function isUrlAlive(url: string): Promise<boolean> {
@@ -106,6 +133,104 @@ async function isUrlAlive(url: string): Promise<boolean> {
   }
 }
 
+interface TavilyResult {
+  title?: string;
+  url?: string;
+  content?: string;
+  score?: number;
+  published_date?: string;
+}
+
+async function searchTavily(
+  apiKey: string,
+  query: string,
+  startDate: string,
+  endDate: string,
+): Promise<TavilyResult[]> {
+  const res = await fetch(TAVILY_URL, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      query,
+      topic: "news",
+      search_depth: "basic",
+      max_results: MAX_RESULTS_PER_QUERY,
+      start_date: startDate,
+      end_date: endDate,
+      include_answer: false,
+      include_raw_content: false,
+    }),
+  });
+
+  if (!res.ok) {
+    const body = await res.text().catch(() => "");
+    throw new Error(`Tavily API error ${res.status}: ${body}`);
+  }
+
+  const data = (await res.json()) as { results?: TavilyResult[] };
+  return data.results ?? [];
+}
+
+async function collectCandidates(tavilyKey: string, iso: string): Promise<Candidate[]> {
+  const startDate = shiftIsoDate(iso, -LOOKBACK_DAYS);
+  const queries: { category: Category; query: string }[] = [
+    {
+      category: "Polska",
+      query: "sztuczna inteligencja AI IT Polska najnowsze wiadomości technologia",
+    },
+    {
+      category: "Świat",
+      query: "artificial intelligence AI technology IT latest news",
+    },
+  ];
+
+  const seenUrls = new Set<string>();
+  const candidates: Candidate[] = [];
+
+  for (const { category, query } of queries) {
+    const results = await searchTavily(tavilyKey, query, startDate, iso);
+    for (const result of results) {
+      const url = result.url?.trim();
+      const title = result.title?.trim();
+      const content = result.content?.trim();
+      if (!url || !title || !content || seenUrls.has(url)) continue;
+      seenUrls.add(url);
+      candidates.push({
+        id: candidates.length + 1,
+        category,
+        title,
+        url,
+        content: content.slice(0, 1200),
+        publishedDate: result.published_date?.slice(0, 10) ?? null,
+        score: result.score ?? 0,
+      });
+    }
+  }
+
+  // Zostaw tylko kandydatów, których źródło faktycznie odpowiada.
+  const alive = await Promise.all(
+    candidates.map(async (candidate) => ({
+      candidate,
+      alive: await isUrlAlive(candidate.url),
+    })),
+  );
+  const verified = alive.filter((entry) => entry.alive).map((entry) => entry.candidate);
+
+  const polish = verified.filter((c) => c.category === "Polska").length;
+  const world = verified.filter((c) => c.category === "Świat").length;
+  if (polish < 1 || world < 2) {
+    throw new Error(
+      `Za mało zweryfikowanych kandydatów z Tavily (Polska: ${polish}, Świat: ${world}). ` +
+        "Sprawdź klucz TAVILY_API_KEY i spróbuj ponownie później.",
+    );
+  }
+
+  return verified;
+}
+
 function stripToJson(text: string): string {
   const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
   if (fenced) return fenced[1].trim();
@@ -115,107 +240,103 @@ function stripToJson(text: string): string {
   return text.trim();
 }
 
-async function callPerplexity(apiKey: string, systemPrompt: string, userPrompt: string, schema: object): Promise<string> {
-  const res = await fetch(PPLX_URL, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      model: PPLX_MODEL,
-      messages: [
-        { role: "system", content: systemPrompt },
-        { role: "user", content: userPrompt },
-      ],
-      response_format: {
-        type: "json_schema",
-        json_schema: { schema },
-      },
-    }),
-  });
-
-  if (!res.ok) {
-    const body = await res.text().catch(() => "");
-    throw new Error(`Perplexity API error ${res.status}: ${body}`);
+function sourceLabelFromUrl(url: string): string {
+  try {
+    return new URL(url).hostname.replace(/^www\./, "");
+  } catch {
+    return url;
   }
-
-  const data = (await res.json()) as { choices: { message: { content: string } }[] };
-  return data.choices?.[0]?.message?.content ?? "";
 }
 
-async function generateItems(apiKey: string, iso: string): Promise<RawItem[]> {
-  const systemPrompt =
-    "Jesteś researcherem newsroomu technologicznego. Zawsze podajesz wyłącznie realne, sprawdzone informacje z prawdziwymi, działającymi adresami URL źródeł. Odpowiadasz po polsku.";
+async function generateItems(
+  geminiKey: string,
+  model: string,
+  iso: string,
+  candidates: Candidate[],
+): Promise<BriefingItem[]> {
+  const candidateList = candidates
+    .map(
+      (c) =>
+        `[${c.id}] Kategoria: ${c.category}\nTytuł: ${c.title}\nData publikacji: ${c.publishedDate ?? "nieznana"}\nTreść: ${c.content}`,
+    )
+    .join("\n\n");
 
-  const userPrompt = `Znajdź DOKŁADNIE 3 aktualne newsy z ostatnich 24-48 godzin (dzisiaj to ${iso}) o AI i IT: 1 z kategorii "Polska" i 2 z kategorii "Świat".
+  const prompt = `Dzisiaj jest ${iso}. Poniżej masz listę kandydatów na newsy AI/IT z ostatnich ${LOOKBACK_DAYS} dni, znalezionych przez wyszukiwarkę.
+
+Wybierz DOKŁADNIE 3 newsy: 1 z kategorii "Polska" i 2 z kategorii "Świat". Wybieraj wyłącznie spośród kandydatów z listy, odwołując się do nich przez candidateId.
 
 WYMAGANIA KRYTYCZNE:
-- Tylko realne, świeże wydarzenia znalezione przez wyszukiwanie - nie wymyślaj faktów.
-- Każdy news musi mieć realny, działający URL źródła (preferuj krótki, stabilny adres bezpośrednio do artykułu).
-- Pisz po polsku, rzeczowo, bez clickbaitu.
+- Nie wymyślaj faktów spoza treści kandydata. Jeśli treść czegoś nie mówi, nie dopisuj tego.
+- title: polski, rzeczowy tytuł bez clickbaitu (możesz przetłumaczyć/przeredagować tytuł kandydata).
+- summary: 2-3 zdania konkretnych faktów po polsku, tylko na podstawie treści kandydata.
+- eventDate: data zdarzenia w formacie YYYY-MM-DD; jeśli kandydat podaje datę publikacji, użyj jej, w przeciwnym razie użyj ${iso}.
+- eventNote: krótki opis wydarzenia, pół zdania, po polsku.
+- Trzy wybrane newsy muszą dotyczyć różnych wydarzeń.
 
-Pola dla każdego newsa: title, category ("Polska" albo "Świat"), summary (2-3 zdania konkretnych faktów), eventDate (YYYY-MM-DD), eventNote (krótki opis wydarzenia, pół zdania), sourceLabel (nazwa źródła), sourceUrl (pełny, działający adres URL).`;
+KANDYDACI:
 
-  const content = await callPerplexity(apiKey, systemPrompt, userPrompt, ITEM_SCHEMA);
-  const jsonText = stripToJson(content);
-  const parsed = JSON.parse(jsonText) as { items: RawItem[] };
+${candidateList}`;
 
-  if (!parsed.items || !Array.isArray(parsed.items) || parsed.items.length === 0) {
-    throw new Error("Model nie zwrócił poprawnej listy newsów.");
+  const client = new GoogleGenAI({ apiKey: geminiKey });
+  const response = await client.models.generateContent({
+    model,
+    contents: prompt,
+    config: {
+      systemInstruction:
+        "Jesteś researcherem newsroomu technologicznego. Pracujesz wyłącznie na dostarczonych źródłach i odpowiadasz po polsku.",
+      responseMimeType: "application/json",
+      responseJsonSchema: ITEM_SCHEMA,
+      temperature: 0.3,
+    },
+  });
+
+  const text = response.text ?? "";
+  const parsed = JSON.parse(stripToJson(text)) as { items?: GeminiItem[] };
+  if (!parsed.items || !Array.isArray(parsed.items) || parsed.items.length !== 3) {
+    throw new Error("Gemini nie zwróciło dokładnie 3 newsów.");
   }
 
-  return parsed.items;
-}
-
-const ALT_SOURCE_SCHEMA = {
-  type: "object",
-  properties: {
-    sourceLabel: { type: "string" },
-    sourceUrl: { type: "string" },
-  },
-  required: ["sourceLabel", "sourceUrl"],
-};
-
-async function regenerateSourceForItem(
-  apiKey: string,
-  item: RawItem,
-): Promise<{ sourceLabel: string; sourceUrl: string } | null> {
-  const systemPrompt = "Znajdujesz alternatywne, działające źródła internetowe. Odpowiadasz po polsku.";
-  const userPrompt = `Poprzedni adres URL źródła dla newsa "${item.title}" (${item.sourceUrl}) nie działa (błąd HTTP lub timeout).
-Znajdź INNY, realny i działający adres URL dotyczący tego samego wydarzenia lub tej samej organizacji (może to być strona główna wiarygodnego źródła, np. oficjalny blog firmy albo redakcji).`;
-
-  try {
-    const content = await callPerplexity(apiKey, systemPrompt, userPrompt, ALT_SOURCE_SCHEMA);
-    const jsonText = stripToJson(content);
-    return JSON.parse(jsonText) as { sourceLabel: string; sourceUrl: string };
-  } catch {
-    return null;
-  }
-}
-
-async function ensureWorkingSource(apiKey: string, item: RawItem): Promise<RawItem> {
-  for (let attempt = 0; attempt < MAX_ITEM_RETRIES; attempt++) {
-    if (item.sourceUrl && (await isUrlAlive(item.sourceUrl))) {
-      return item;
+  const byId = new Map(candidates.map((c) => [c.id, c]));
+  const usedIds = new Set<number>();
+  const items: BriefingItem[] = parsed.items.map((item) => {
+    const candidate = byId.get(item.candidateId);
+    if (!candidate) {
+      throw new Error(`Gemini wybrało nieistniejącego kandydata: ${item.candidateId}`);
     }
-    const alt = await regenerateSourceForItem(apiKey, item);
-    if (alt?.sourceUrl) {
-      item = { ...item, sourceLabel: alt.sourceLabel || item.sourceLabel, sourceUrl: alt.sourceUrl };
+    if (usedIds.has(candidate.id)) {
+      throw new Error(`Gemini wybrało kandydata ${candidate.id} więcej niż raz.`);
     }
+    usedIds.add(candidate.id);
+
+    if (!item.title?.trim() || !item.summary?.trim() || !item.eventNote?.trim()) {
+      throw new Error(`Gemini zwróciło niekompletny news dla kandydata ${candidate.id}.`);
+    }
+    const eventDate = /^\d{4}-\d{2}-\d{2}$/.test(item.eventDate) ? item.eventDate : iso;
+
+    return {
+      title: item.title.trim(),
+      category: candidate.category,
+      summary: item.summary.trim(),
+      eventDate,
+      eventNote: item.eventNote.trim(),
+      sourceLabel: sourceLabelFromUrl(candidate.url),
+      sourceUrl: candidate.url,
+    };
+  });
+
+  const polish = items.filter((i) => i.category === "Polska").length;
+  const world = items.filter((i) => i.category === "Świat").length;
+  if (polish !== 1 || world !== 2) {
+    throw new Error(
+      `Nieprawidłowy podział kategorii (Polska: ${polish}, Świat: ${world}), oczekiwano 1/2.`,
+    );
   }
 
-  if (item.sourceUrl && (await isUrlAlive(item.sourceUrl))) {
-    return item;
-  }
-
-  const pool = FALLBACK_SOURCES[item.category];
-  const fallback = pool[Math.floor(Math.random() * pool.length)];
-  console.warn(`⚠️  Nie udało się zweryfikować źródła dla "${item.title}" - użyto fallbacku: ${fallback.url}`);
-  return { ...item, sourceLabel: fallback.label, sourceUrl: fallback.url };
+  // Polska na górze, potem świat - jak w dotychczasowych briefingach.
+  return items.sort((a, b) => (a.category === b.category ? 0 : a.category === "Polska" ? -1 : 1));
 }
 
-function renderMarkdown(iso: string, humanPl: string, items: RawItem[]): string {
+function renderMarkdown(iso: string, humanPl: string, items: BriefingItem[]): string {
   const polishCount = items.filter((item) => item.category === "Polska").length;
   const worldCount = items.filter((item) => item.category === "Świat").length;
 
@@ -253,9 +374,15 @@ async function fileExists(filePath: string): Promise<boolean> {
 }
 
 async function main() {
-  const apiKey = process.env.PERPLEXITY_API_KEY;
-  if (!apiKey) {
-    throw new Error("Brak PERPLEXITY_API_KEY w zmiennych środowiskowych.");
+  const tavilyKey = process.env.TAVILY_API_KEY;
+  const geminiKey = process.env.GEMINI_API_KEY;
+  const model = process.env.GEMINI_MODEL?.trim() || DEFAULT_GEMINI_MODEL;
+
+  if (!tavilyKey) {
+    throw new Error("Brak TAVILY_API_KEY w zmiennych środowiskowych.");
+  }
+  if (!geminiKey) {
+    throw new Error("Brak GEMINI_API_KEY w zmiennych środowiskowych.");
   }
 
   const { iso, humanPl } = getWarsawDateParts();
@@ -267,22 +394,20 @@ async function main() {
     return;
   }
 
-  console.log(`🔎 Generuję briefing na ${iso} (Perplexity ${PPLX_MODEL})...`);
-  const rawItems = await generateItems(apiKey, iso);
+  console.log(`🔎 Szukam newsów na ${iso} (Tavily)...`);
+  const candidates = await collectCandidates(tavilyKey, iso);
+  console.log(`📰 Zweryfikowani kandydaci: ${candidates.length}`);
 
-  console.log(`🔗 Weryfikuję ${rawItems.length} adresów źródłowych...`);
-  const verifiedItems: RawItem[] = [];
-  for (const item of rawItems) {
-    verifiedItems.push(await ensureWorkingSource(apiKey, item));
-  }
+  console.log(`✍️  Generuję briefing (Gemini ${model})...`);
+  const items = await generateItems(geminiKey, model, iso, candidates);
 
-  const markdown = renderMarkdown(iso, humanPl, verifiedItems);
+  const markdown = renderMarkdown(iso, humanPl, items);
 
   await mkdir(outDir, { recursive: true });
   await writeFile(outFile, markdown, "utf-8");
 
   console.log(`✅ Zapisano ${outFile}`);
-  verifiedItems.forEach((item) => console.log(`   - [${item.category}] ${item.title} -> ${item.sourceUrl}`));
+  items.forEach((item) => console.log(`   - [${item.category}] ${item.title} -> ${item.sourceUrl}`));
 }
 
 main().catch((err) => {
